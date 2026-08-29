@@ -1,0 +1,6 @@
+anthropic
+langgraph
+gitpython
+pydantic
+pytest
+python-dotenv
