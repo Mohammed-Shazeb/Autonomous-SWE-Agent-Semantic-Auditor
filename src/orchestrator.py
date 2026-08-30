@@ -64,6 +64,7 @@ class PipelineState(TypedDict):
     error: Optional[str]
     retries_used: Optional[int]
     executor_status: Optional[str]
+    test_filter: Optional[str]
     auto_approve: bool
 
 
@@ -198,6 +199,7 @@ def executor_node(state: PipelineState) -> dict:
         "test_output": result.get("test_output"),
         "retries_used": result.get("retries_used"),
         "executor_status": result.get("status"),
+        "test_filter": result.get("test_filter"),
         "logs": [f"[graph] issue_number={issue_number}"] + result.get("logs", []),
         "error": result.get("error"),
     }
@@ -222,6 +224,7 @@ def auditor_node(state: PipelineState) -> dict:
         state.get("plan") or {},
         state.get("diff") or "",
         test_output,
+        test_filter=state.get("test_filter"),
     )
     verdict = strip_meta(result)
     tests_green = test_output.get("exit_code") == 0
@@ -309,6 +312,7 @@ def run_issue_to_resolution(
         "error": None,
         "retries_used": None,
         "executor_status": None,
+        "test_filter": None,
         "auto_approve": auto_approve,
     }
 

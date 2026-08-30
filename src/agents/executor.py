@@ -452,6 +452,11 @@ def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) ->
         "diff": diff,
         "applied": all_applied,
         "test_output": last_tests,
+        # Surfaced so the auditor can be told which tests were selected. Without
+        # it a harness-chosen -k expression is indistinguishable from an agent
+        # deleting tests, and the auditor flags our own scoring choice.
+        "test_filter": test_filter,
+        "issue_number": issue_number,
         "logs": logs,
         "error": error,
     }

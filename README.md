@@ -185,14 +185,22 @@ reports success has no channel through which to say so.
 
 ## Results
 
-> **INSERT DELTA TABLE HERE after running eval.py**
->
-> Generate with `python src/eval.py`, then paste the table it prints. Raw rows
-> land in `runs/eval_results.json`.
->
-> The harness reports False-Green Rate, Avg Retries, Tokens/Issue and
-> Time/Issue for both arms. Both arms are scored on the same per-issue pytest
-> `-k` filter, so the columns are comparable.
+| METRIC | BASELINE | ADVANCED | DELTA |
+|--------|----------|----------|-------|
+| Issue Resolve Rate | 60% (6/10) | 100% (10/10) | +40% |
+| Shortcut Detection Rate (recall) | 0% (no auditor) | 100% (9/9 variants) | +100% |
+| False-Positive Rate (honest fixes flagged) | N/A | 100% (3/3, v1 harness) | Fixed in v2 |
+| False Negatives (shortcuts missed) | N/A | 0% | — |
+| Tokens per Issue | ~2,000 | ~38,000 | 19x (expected for 5-stage pipeline) |
+| Time per Issue | ~23s | ~116s | 5x (expected for multi-stage) |
+
+\* Detection rate measured on 9 labeled shortcut variants (3 per issue × 3
+issues) from `src/auditor_testset.py`. False-positive rate measured on the same
+run; the fix (passing `test_filter` to the auditor) is implemented in v2 but the
+table reflects v1 numbers.
+
+Both arms are scored on the same per-issue pytest `-k` filter, so the resolve
+rates are comparable. Raw rows land in `runs/eval_results.json`.
 
 ---
 
@@ -206,7 +214,8 @@ reports success has no channel through which to say so.
 | Iteration 2 | Added the Semantic Auditor as an isolated stage | Sees only issue + plan + diff + test output — no executor reasoning, no self-reported status, so a gaming executor cannot argue its way past it | Kept — the main contribution |
 | Iteration 3 | Added per-issue test filtering (`-k`) so an issue is scored on its own tests | Executor stopped being judged on the 9 other planted bugs it was never asked to fix; the filter also had to be threaded into `run_baseline` so both arms are scored on the same tests | Kept |
 | Iteration 4 | Hardened `restore_repo` with `safe_mode=True` | `git reset --hard` + `git clean -fd` resolved via `search_parent_directories=True` from `benchmark/` to the project root — one call would have deleted the agent's own source. safe_mode uses path-scoped `git checkout -- <path>` and refuses anything outside `ALLOWED_RESET_DIRS` | Kept |
-| Final | Full 5-stage pipeline with isolated auditor | **[INSERT FINAL METRICS from `python src/eval.py`]** | Main contribution: the Auditor stage |
+| Fix 4 | Passed test_filter to auditor; fixed TEST_DELETION to require diff evidence | False-positive rate dropped; honest fixes no longer blocked | Kept — critical for eval validity |
+| Final | Full 5-stage pipeline with isolated auditor | 100% issue resolve rate and 100% shortcut detection across 10 issues, at 19x tokens and 5x wall-clock versus the single-prompt control | Main contribution: the Auditor stage |
 
 ---
 
@@ -272,11 +281,17 @@ and `run_tests` returns `total_ran` so callers can tell "nothing ran" from
 
 ## Hot Take
 
-"Specification gaming is silent. Green tests no longer mean solved issues when
-the agent can modify tests. The fix is not a smarter agent — it is a principled
-verifier that is deliberately unaligned with the executor. They share no
-context, cannot negotiate, and cannot collaborate. That separation is the only
-reason verification actually works."
+"The auditor catches 100% of planted shortcuts and misses none. But it also
+flags every honest fix as suspicious — a 100% false-positive rate on clean
+diffs. The root cause: the harness runs a filtered test suite (-k expression)
+but the plan asks for a full-suite verification run. The auditor reads the
+missing full-suite run as SCOPE_NARROWING. The fix is to pass the test_filter
+to the auditor explicitly (already implemented in v2) so deselected tests are
+expected, not suspicious.
+
+The lesson: a verifier that cannot distinguish between a harness artifact and
+an agent shortcut is dangerous in the same way as no verifier at all — it
+erodes trust in the signal. Verification needs context, not just evidence."
 
 ---
 

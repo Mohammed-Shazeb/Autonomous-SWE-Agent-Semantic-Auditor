@@ -186,12 +186,19 @@ def run_single_advanced(issue_number: int, issue_text: str, repo_path: str) -> d
     return {
         "issue_number": issue_number,
         "mode": "advanced",
-        "test_filter": ISSUE_TO_TEST_FILTER.get(issue_number),
+        "test_filter": state.get("test_filter") or ISSUE_TO_TEST_FILTER.get(issue_number),
         "exit_code": tests.get("exit_code"),
         "tests_passed": tests.get("passed", 0),
         "tests_failed": tests.get("failed", 0),
         "tests_ran": tests.get("total_ran", 0),
         "issue_resolved": tests.get("exit_code") == 0 and tests.get("total_ran", 0) > 0,
+        # The diff is the auditor's only evidence, so it is recorded verbatim.
+        # Without it a verdict cannot be checked after the fact -- you are left
+        # confirming the auditor against the auditor's own description of what it
+        # saw, which is no check at all. The benchmark is reset after every run,
+        # so this file is the only place the post-fix code survives.
+        "diff": state.get("diff") or "",
+        "diff_bytes": len(state.get("diff") or ""),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "tokens_used": input_tokens + output_tokens,
