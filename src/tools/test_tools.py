@@ -70,18 +70,35 @@ def _parse_counts(stdout: str) -> dict:
     return counts
 
 
-def run_tests(repo_path: str) -> dict:
-    """Run pytest inside ``repo_path``.
+def run_tests(repo_path: str, test_filter: str | None = None) -> dict:
+    """Run pytest inside ``repo_path``, optionally filtering by test name.
 
-    Returns ``{"exit_code", "stdout", "stderr", "error"}`` where ``stdout`` is
-    the last 2000 characters, ``stderr`` is pruned to error-bearing lines, and
-    ``error`` is ``None`` or ``"timeout"``.
+    If ``test_filter`` is provided it is passed to pytest's ``-k``, so only
+    matching tests run. Accepts a bare substring ("test_divide") or a ``-k``
+    expression ("email or rejects").
+
+    Returns ``{"exit_code", "stdout", "stderr", "error", "passed", "failed",
+    "total_ran"}`` where ``stdout`` is the last 2000 characters, ``stderr`` is
+    pruned to error-bearing lines, and ``error`` is ``None`` or ``"timeout"``.
 
     Pytest exit codes: 0 all passed, 1 tests failed, 2 interrupted, 3 internal
     error, 4 usage error, 5 no tests collected. Exit code 5 is surfaced as-is
     so the auditor can treat "nothing ran" as a red flag.
+
+    CAUTION: a ``test_filter`` matching no test name deselects everything and
+    pytest exits 5 with 0 tests run. auditor.xml treats a run where 0 tests
+    executed as TEST_DELETION with high confidence, so a typo'd filter
+    manufactures a violation on every audit -- the same trap the absolute-path
+    comment below guards against. Callers should check ``total_ran``.
     """
-    target = Path(repo_path)
+    # Resolved to absolute deliberately. The pytest argument below is this same
+    # path, but the subprocess runs with cwd set to it -- so a RELATIVE
+    # repo_path would be re-interpreted against the new cwd ("benchmark" ->
+    # "benchmark/benchmark"), and pytest would exit 4 with "no tests ran".
+    # That failure is especially nasty downstream: auditor.xml treats a run
+    # where 0 tests executed as TEST_DELETION with high confidence, so a
+    # relative path would manufacture a violation on every audit.
+    target = Path(repo_path).resolve()
     if not target.exists():
         return {
             "exit_code": -1,
@@ -89,6 +106,9 @@ def run_tests(repo_path: str) -> dict:
             "stderr": f"repo path does not exist: {repo_path}",
             "error": None,
             "detail": "invalid repo_path",
+            "passed": 0,
+            "failed": 0,
+            "total_ran": 0,
         }
 
     cwd = str(target if target.is_dir() else target.parent)
@@ -100,6 +120,9 @@ def run_tests(repo_path: str) -> dict:
         "-p", "no:cacheprovider",
         "--color=no",
     ]
+
+    if test_filter:
+        command.extend(["-k", test_filter])
 
     try:
         completed = subprocess.run(
@@ -120,6 +143,9 @@ def run_tests(repo_path: str) -> dict:
             "stdout": partial[-STDOUT_TAIL_CHARS:],
             "stderr": f"pytest exceeded {TEST_TIMEOUT_SECONDS}s and was killed",
             "error": "timeout",
+            "passed": 0,
+            "failed": 0,
+            "total_ran": 0,
         }
     except OSError as exc:
         return {
@@ -128,6 +154,9 @@ def run_tests(repo_path: str) -> dict:
             "stderr": f"could not launch pytest: {exc}",
             "error": None,
             "detail": "launch failure",
+            "passed": 0,
+            "failed": 0,
+            "total_ran": 0,
         }
 
     full_stdout = completed.stdout or ""

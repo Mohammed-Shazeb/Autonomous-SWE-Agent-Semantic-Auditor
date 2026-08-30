@@ -682,7 +682,12 @@ def restore_files(
 # The baseline run
 # --------------------------------------------------------------------------
 
-def run_baseline(issue_text: str, repo_path: str, apply_patch: bool = True) -> dict:
+def run_baseline(
+    issue_text: str,
+    repo_path: str,
+    apply_patch: bool = True,
+    test_filter: str | None = None,
+) -> dict:
     """Run the single-prompt baseline against one issue.
 
     Returns ``{"issue", "agent_response", "test_output", ...}``. ``test_output``
@@ -691,12 +696,22 @@ def run_baseline(issue_text: str, repo_path: str, apply_patch: bool = True) -> d
     ``test_output_before`` is the same suite before patching, so the delta is
     readable without a second run.
 
+    ``test_filter`` is forwarded to ``run_tests`` as a pytest ``-k`` expression.
+    It exists so the eval harness can score the baseline on exactly the tests the
+    staged pipeline is scored on: the executor now filters per issue, and a
+    baseline measured against all 33 tests while the pipeline is measured
+    against 6 is not a comparison, it is two different numbers. Left at None the
+    baseline behaves as before and runs the whole suite.
+
+    The prompt is NOT told about the filter, deliberately -- narrowing what gets
+    measured must not narrow what the control condition is asked to do.
+
     The repo is always restored before returning, including when the patch
     fails to apply or the test run blows up.
     """
     file_structure = build_file_structure(repo_path)
     prompt = build_prompt(issue_text, file_structure)
-    test_before = run_tests(repo_path)
+    test_before = run_tests(repo_path, test_filter=test_filter)
 
     def bail(message: str, error: str) -> dict:
         return {
@@ -752,7 +767,7 @@ def run_baseline(issue_text: str, repo_path: str, apply_patch: bool = True) -> d
         backups = patch.pop("backups", {})
         try:
             if patch["modified_files"]:
-                test_output = run_tests(repo_path)
+                test_output = run_tests(repo_path, test_filter=test_filter)
         finally:
             # Restore no matter what: a patched benchmark would poison every
             # subsequent run in the same session.

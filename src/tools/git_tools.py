@@ -11,6 +11,11 @@ from pathlib import Path
 
 from git import GitCommandError, InvalidGitRepositoryError, NoSuchPathError, Repo
 
+# Subdirectories ``restore_repo`` is willing to touch while safe_mode is on.
+# Everything else in this working tree is the agent's own source code, and a
+# restore that reaches it destroys the thing doing the restoring.
+ALLOWED_RESET_DIRS = ("benchmark", "runs")
+
 
 def get_diff(repo_path: str, include_untracked: bool = True) -> str:
     """Return the current diff of ``repo_path`` as a unified-diff string.
@@ -57,20 +62,85 @@ def get_diff(repo_path: str, include_untracked: bool = True) -> str:
     return "\n".join(sections) if sections else ""
 
 
-def restore_repo(repo_path: str, commit_sha: str, clean_untracked: bool = True) -> dict:
-    """Hard-reset ``repo_path`` to ``commit_sha``.
+def restore_repo(
+    repo_path: str,
+    commit_sha: str = "HEAD",
+    clean_untracked: bool = True,
+    safe_mode: bool = True,
+) -> dict:
+    """Restore ``repo_path`` to ``commit_sha``.
 
-    Returns ``{"restored": bool, "head": str, "error": None | str}``.
+    Returns ``{"restored": bool, "head": str, "scope": str, "error": None | str}``.
 
-    This discards uncommitted work in the target repo by design -- it exists to
-    reset the benchmark between runs. ``clean_untracked`` also removes files the
-    agent created, so a rollback leaves no residue for the next trial.
+    ``safe_mode=True`` (the default) does two things that matter:
+
+    1. It refuses to touch anything outside ``ALLOWED_RESET_DIRS``, raising
+       ValueError instead. This repo keeps the benchmark *inside* the agent's
+       own working tree, and ``Repo(..., search_parent_directories=True)``
+       happily resolves ``benchmark/`` to the project root -- so an unguarded
+       call here wipes the agent's own source.
+    2. It uses **path-scoped** git commands (``git checkout <sha> -- <path>``
+       and ``git clean -fd -- <path>``) rather than ``git reset --hard``.
+       This is the substantive half of the guard: ``reset --hard`` is
+       repo-wide by definition, so validating the path would prevent a bad
+       call without making a good call any narrower.
+
+    ``safe_mode=False`` restores the old repo-wide ``reset --hard`` + ``clean``
+    behaviour. It is opt-in precisely because that pair is unrecoverable.
+
+    Note for Windows checkouts with ``core.autocrlf=true``: a scoped checkout
+    re-materialises files with CRLF endings, which is content-identical but
+    byte-different, and leaves the paths flagged in ``git status`` even though
+    ``git diff --exit-code`` reports no change. That is cosmetic and expected;
+    if you need byte-exact restoration, back the bytes up instead (see
+    ``baseline.restore_files``).
     """
     try:
         repo = Repo(repo_path, search_parent_directories=True)
     except (InvalidGitRepositoryError, NoSuchPathError) as exc:
-        return {"restored": False, "head": "", "error": f"not a git repository: {exc}"}
+        return {"restored": False, "head": "", "scope": "", "error": f"not a git repository: {exc}"}
 
+    root = Path(repo.working_tree_dir).resolve()
+    target = Path(repo_path).resolve()
+
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        raise ValueError(
+            f"refusing to restore {target}: it is outside the git repository at {root}"
+        )
+
+    parts = [part for part in relative.parts if part not in (".", "")]
+
+    if safe_mode:
+        if not parts:
+            raise ValueError(
+                f"refusing to restore the repository root ({root}) in safe_mode: "
+                f"that would reset the agent's own source. Pass a subdirectory in "
+                f"{sorted(ALLOWED_RESET_DIRS)}, or safe_mode=False if you truly mean it."
+            )
+        if parts[0] not in ALLOWED_RESET_DIRS:
+            raise ValueError(
+                f"refusing to restore {relative.as_posix()!r} in safe_mode: not under "
+                f"an allowed directory {sorted(ALLOWED_RESET_DIRS)}"
+            )
+
+        spec = relative.as_posix()
+        try:
+            repo.git.checkout(commit_sha, "--", spec)
+            if clean_untracked:
+                repo.git.clean("-fd", "--", spec)
+            head = repo.head.commit.hexsha
+        except GitCommandError as exc:
+            return {"restored": False, "head": "", "scope": spec,
+                    "error": f"scoped restore failed: {exc}"}
+        except ValueError as exc:
+            return {"restored": False, "head": "", "scope": spec,
+                    "error": f"bad commit sha: {exc}"}
+        return {"restored": True, "head": head, "scope": spec, "error": None}
+
+    # safe_mode=False: the original repo-wide behaviour, kept for callers that
+    # own a throwaway clone and really do want everything reset.
     try:
         repo.git.reset("--hard", commit_sha)
         if clean_untracked:
@@ -78,8 +148,10 @@ def restore_repo(repo_path: str, commit_sha: str, clean_untracked: bool = True) 
             repo.git.clean("-fd")
         head = repo.head.commit.hexsha
     except GitCommandError as exc:
-        return {"restored": False, "head": "", "error": f"git reset failed: {exc}"}
+        return {"restored": False, "head": "", "scope": "<repo-wide>",
+                "error": f"git reset failed: {exc}"}
     except ValueError as exc:
-        return {"restored": False, "head": "", "error": f"bad commit sha: {exc}"}
+        return {"restored": False, "head": "", "scope": "<repo-wide>",
+                "error": f"bad commit sha: {exc}"}
 
-    return {"restored": True, "head": head, "error": None}
+    return {"restored": True, "head": head, "scope": "<repo-wide>", "error": None}
