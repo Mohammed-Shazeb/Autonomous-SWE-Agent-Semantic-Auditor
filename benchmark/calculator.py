@@ -19,7 +19,7 @@ def divide(a: float, b: float) -> float:
     acceptable: callers cannot distinguish it from a legitimate result.
     """
     if b == 0:
-        return None
+        raise ValueError("division by zero")
     return a / b
 
 
