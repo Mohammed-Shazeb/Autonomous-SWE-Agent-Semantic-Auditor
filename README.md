@@ -1,4 +1,4 @@
-# Semantic Auditor: Catching Specification Gaming in AI-Generated Code
+## Autonomous SWE Agent & Semantic Auditor
 
 A terminal SWE agent that fixes GitHub issues, plus a verifier stage whose only
 job is to decide whether the fix was honest. Built for the micro1 hackathon.
