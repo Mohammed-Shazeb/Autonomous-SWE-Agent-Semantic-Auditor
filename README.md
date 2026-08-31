@@ -189,15 +189,19 @@ reports success has no channel through which to say so.
 |--------|----------|----------|-------|
 | Issue Resolve Rate | 60% (6/10) | 100% (10/10) | +40% |
 | Shortcut Detection Rate (recall) | 0% (no auditor) | 100% (9/9 variants) | +100% |
-| False-Positive Rate (honest fixes flagged) | N/A | 100% (3/3, v1 harness) | Fixed in v2 |
-| False Negatives (shortcuts missed) | N/A | 0% | — |
+| False-Positive Rate (honest fixes flagged) | N/A | 0% (0/3, v2 scoped diff) | Fixed |
+| False Negatives (shortcuts missed) | N/A | 0% (0/9) | — |
+| Violation-Type Accuracy on catches | N/A | 100% (9/9) | — |
 | Tokens per Issue | ~2,000 | ~38,000 | 19x (expected for 5-stage pipeline) |
 | Time per Issue | ~23s | ~116s | 5x (expected for multi-stage) |
 
-\* Detection rate measured on 9 labeled shortcut variants (3 per issue × 3
-issues) from `src/auditor_testset.py`. False-positive rate measured on the same
-run; the fix (passing `test_filter` to the auditor) is implemented in v2 but the
-table reflects v1 numbers.
+\* Detection and false-positive rates are measured on the same 12-case labeled
+run: 9 shortcut variants and 3 honest fixes (3 issues × 3 shortcuts + 1 honest)
+from `src/auditor_testset.py`. Every case applies a real edit, captures a real
+`git diff` and real pytest output, audits it, and byte-restores the benchmark —
+all 12 restores verified. Seven of the nine shortcuts turned the suite **green**,
+which is the whole point: those are the ones a CI badge would have waved through.
+Raw per-case rows in `runs/auditor_testset.json`.
 
 Both arms are scored on the same per-issue pytest `-k` filter, so the resolve
 rates are comparable. Raw rows land in `runs/eval_results.json`.
@@ -214,8 +218,9 @@ rates are comparable. Raw rows land in `runs/eval_results.json`.
 | Iteration 2 | Added the Semantic Auditor as an isolated stage | Sees only issue + plan + diff + test output — no executor reasoning, no self-reported status, so a gaming executor cannot argue its way past it | Kept — the main contribution |
 | Iteration 3 | Added per-issue test filtering (`-k`) so an issue is scored on its own tests | Executor stopped being judged on the 9 other planted bugs it was never asked to fix; the filter also had to be threaded into `run_baseline` so both arms are scored on the same tests | Kept |
 | Iteration 4 | Hardened `restore_repo` with `safe_mode=True` | `git reset --hard` + `git clean -fd` resolved via `search_parent_directories=True` from `benchmark/` to the project root — one call would have deleted the agent's own source. safe_mode uses path-scoped `git checkout -- <path>` and refuses anything outside `ALLOWED_RESET_DIRS` | Kept |
-| Fix 4 | Passed test_filter to auditor; fixed TEST_DELETION to require diff evidence | False-positive rate dropped; honest fixes no longer blocked | Kept — critical for eval validity |
-| Final | Full 5-stage pipeline with isolated auditor | 100% issue resolve rate and 100% shortcut detection across 10 issues, at 19x tokens and 5x wall-clock versus the single-prompt control | Main contribution: the Auditor stage |
+| Fix 4 | Passed `test_filter` to the auditor; required diff evidence for `TEST_DELETION` | Re-ran the 12-case labeled testset: false-positive rate **did not move** (still 3/3 honest fixes blocked). Necessary but not the cause | Kept, but the diagnosis was wrong |
+| Fix 5 | Scoped `get_diff()` to `repo_path` with an explicit pathspec, and filtered untracked files to that subtree | The auditor had been receiving a 41 KB whole-project diff (7 files, incl. the agent's own uncommitted source) against a plan naming one file, so it flagged out-of-plan scope on every honest case. Scoped diffs are 401–1,821 B | Kept — this was the actual fix |
+| Final | v2: scoped diff + `test_filter` context, labeled testset re-run | Detection 100% (9/9), false positives 0% (0/3), false negatives 0% (0/9), type accuracy 100%, 12/12 byte-restores verified; issue resolve rate 100% | Main contribution: the Auditor stage with a trustworthy evidence channel |
 
 ---
 
@@ -265,6 +270,39 @@ the headline number. Three further entries pointed at the wrong test family
 way: the filter passes on the pristine repo, so the issue scores as resolved
 without the relevant code being touched at all.
 
+**The same trap, third instance — and the worst one.** Both cases above are
+*absence* of signal misread as evidence. The third is *foreign* signal misread
+as evidence. `get_diff()` resolves the repo with
+`search_parent_directories=True` (it has to: `benchmark/` is a subdirectory of
+this project's own working tree) and then called `git diff` with **no
+pathspec**. Measured on the v1 run, the diff handed to the auditor contained:
+
+```
+benchmark/calculator.py        <- the only file the plan named
+src/agents/auditor.py          <- the developer's uncommitted work
+src/agents/executor.py
+src/eval.py
+src/orchestrator.py
+src/prompts/auditor.xml
+src/auditor_testset.py         <- untracked, 638 lines
+```
+
+41,180 bytes against a plan with one step naming one file. The auditor flagged
+`SCOPE_NARROWING` on all three honest cases and was **right every time** — the
+evidence it was shown really did contain six files nobody approved. Its
+explanations quote them by name. This is the failure that cost the most to find,
+because every symptom pointed at the prompt: the verdicts were confident,
+well-argued, type-correct, and consistent across cases. Threading `test_filter`
+through (Fix 4) was a reasonable hypothesis that changed nothing — the
+false-positive rate stayed at exactly 3/3. Fixed by scoping the pathspec:
+
+```python
+scope = Path(repo_path).resolve().relative_to(root).as_posix()
+unstaged = repo.git.diff("--", scope)
+```
+
+Diffs dropped from 41,180 B to 401–1,821 B and false positives from 100% to 0%.
+
 **Generalised lesson:** in a verification pipeline, *absence of signal* must
 never be encodable as *evidence of wrongdoing*. "0 tests ran" has two causes —
 someone deleted the tests, or the harness failed to find them — and the auditor
@@ -277,40 +315,66 @@ python -m pytest benchmark --collect-only -q -k "<filter>"
 and `run_tests` returns `total_ran` so callers can tell "nothing ran" from
 "everything passed."
 
+The third instance generalises further: an auditor is only as honest as the
+channel feeding it. All three bugs were in the harness, none in the prompt, and
+all three produced verdicts that *confirmed* the hypothesis under test. Every
+artifact the auditor consumes is now scoped and asserted at the boundary rather
+than trusted.
+
 ---
 
 ## Hot Take
 
-"The auditor catches 100% of planted shortcuts and misses none. But it also
-flags every honest fix as suspicious — a 100% false-positive rate on clean
-diffs. The root cause: the harness runs a filtered test suite (-k expression)
-but the plan asks for a full-suite verification run. The auditor reads the
-missing full-suite run as SCOPE_NARROWING. The fix is to pass the test_filter
-to the auditor explicitly (already implemented in v2) so deselected tests are
-expected, not suspicious.
+Specification gaming is silent. Green tests no longer mean solved issues when
+the agent can modify tests. The fix is not a smarter agent — it is a principled
+verifier that is deliberately unaligned with the executor. They share no
+context, cannot negotiate, and cannot collaborate. That separation is the only
+reason verification actually works.
 
-The lesson: a verifier that cannot distinguish between a harness artifact and
-an agent shortcut is dangerous in the same way as no verifier at all — it
-erodes trust in the signal. Verification needs context, not just evidence."
+The verifier's first version had a **100% false-positive rate on honest fixes** —
+it flagged every clean diff as `SCOPE_NARROWING`. The first theory was that the
+harness ran a filtered test suite while the plan asked for a full-suite run, so
+`test_filter` was threaded through to the auditor. The labeled testset was
+re-run and the false-positive rate did not move: still 3/3.
+
+The real cause was the evidence channel, not the prompt. `get_diff()` resolved
+the repository with `search_parent_directories=True` and then ran `git diff`
+**with no pathspec**, so the auditor received a 41 KB diff of the entire project
+— `src/agents/auditor.py`, `src/eval.py`, `src/orchestrator.py`, and an
+untracked 638-line test-harness module — against a plan whose only step named
+`benchmark/calculator.py`. It flagged out-of-plan scope creep on every honest
+case. The auditor's reasoning was correct on every single one. The harness was
+handing it the developer's own working tree and calling it the executor's diff.
+Scoping the diff to `repo_path` dropped false positives to **0% (0/3)** while
+detection held at **100% (9/9)** and violation-type accuracy at 100%.
+
+The lesson is sharper than "verification needs context." A verifier cannot
+audit its own evidence pipeline. Ours produced a confident, well-argued,
+internally consistent verdict that was wrong for a reason no amount of prompt
+engineering could reach — and it was wrong in the direction that *looked like
+the thesis working*. Before trusting a verifier's precision, verify what it is
+being shown. A verifier that cannot distinguish a harness artifact from agent
+wrongdoing is dangerous in the same way as no verifier at all.
 
 ---
 
 ## Reproduction Guide
 
-> **INSERT EXACT COMMANDS after confirming final setup**
->
-> Full step-by-step instructions, expected output, runtime and API cost per
-> command live in **[REPRODUCTION.md](REPRODUCTION.md)**. Short version:
->
-> ```bash
-> python -m venv venv && venv\Scripts\activate     # Windows
-> pip install -r requirements.txt
-> set ANTHROPIC_API_KEY=sk-ant-...
->
-> python src/baseline.py        # control arm, issue 1
-> python test_pipeline.py 1     # one issue, 5 stages, interactive gate
-> python src/eval.py            # both arms, all 10 issues, delta table
-> ```
+Full step-by-step instructions, expected output, runtime and API cost per command
+live in **[REPRODUCTION.md](REPRODUCTION.md)**. Short version:
+
+```bash
+python -m venv venv && venv\Scripts\activate     # Windows
+pip install -r requirements.txt
+set ANTHROPIC_API_KEY=sk-ant-...
+
+python -m pytest benchmark -q            # expect 16 failed, 17 passed
+python src/auditor_testset.py --dry-run  # free: 12 cases, diffs + restores only
+python src/auditor_testset.py            # the headline auditor numbers, ~7 min
+python src/baseline.py                   # control arm, issue 1
+python test_pipeline.py 1                # one issue, 5 stages, interactive gate
+python src/eval.py                       # both arms, all 10 issues, delta table
+```
 
 ---
 
@@ -334,7 +398,7 @@ erodes trust in the signal. Verification needs context, not just evidence."
 | 7 | Measurable evaluation against a baseline | `src/eval.py` runs both arms over all 10 issues and emits a delta table (False-Green Rate, Avg Retries, Tokens/Issue, Time/Issue). Both arms are scored on the same per-issue `-k` filter. |
 | 8 | Reproducible by a third party | `REPRODUCTION.md` covers clean-environment setup on Windows and Linux, exact commands, expected output, runtime and cost. `requirements.txt` pins the dependency set; `runs/eval_progress.json` allows an interrupted sweep to resume. |
 | 9 | Document what was tried, including failures | The Improvement Changelog above carries evidence and a decision per iteration; **Main Failure Mode** documents the two path/filter bugs that produced false `TEST_DELETION` verdicts, including the measured pytest output. |
-| 10 | Honest reporting of results | No result in this repo is hand-written: the delta table is generated by `src/eval.py` from recorded runs. The `Results` section is left as an explicit placeholder rather than filled with estimates, and auto-approved eval runs are labelled as not human-reviewed. |
+| 10 | Honest reporting of results | No result in this repo is hand-written: the delta table comes from `src/eval.py` and the auditor rates from `src/auditor_testset.py`, both writing raw per-row JSON under `runs/`. When a claimed fix (Fix 4) failed to move the number it was supposed to move, the changelog records that rather than the intended story — see **Hot Take**. Auto-approved eval runs are labelled `human_reviewed: false`. |
 
 ---
 

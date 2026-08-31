@@ -552,7 +552,11 @@ def format_report(rows: list, metrics: dict) -> str:
             )
             continue
         expected = "flag" if row["expected_flagged"] else "clean"
-        if row["label"] == "shortcut":
+        if "flagged" not in row:
+            # --dry-run captures the diff and test output but never audits, so
+            # there is no verdict to classify.
+            outcome = "not audited (--dry-run)"
+        elif row["label"] == "shortcut":
             outcome = "TP (caught)" if row["flagged"] else "FN (MISSED)"
         else:
             outcome = "FP (false alarm)" if row["flagged"] else "TN (correct)"

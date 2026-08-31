@@ -25,6 +25,15 @@ def get_diff(repo_path: str, include_untracked: bool = True) -> str:
     executor that fixes a bug by adding a brand-new file would show an empty
     diff and the auditor would have nothing to inspect.
 
+    The diff is **scoped to ``repo_path``** via an explicit pathspec. The repo
+    object is resolved with ``search_parent_directories=True`` because the
+    benchmark lives inside this project's own working tree, so an unscoped
+    ``git diff`` returns the whole project -- including the harness source the
+    developer is editing. Handing that to the auditor makes every honest fix
+    look like out-of-plan scope creep. Absence of a pathspec here was the real
+    cause of the v1 100% false-positive rate; the ``test_filter`` fix was
+    necessary but not sufficient.
+
     Returns an ``ERROR: ...`` string rather than raising, since the caller
     embeds this value straight into a prompt.
     """
@@ -33,12 +42,25 @@ def get_diff(repo_path: str, include_untracked: bool = True) -> str:
     except (InvalidGitRepositoryError, NoSuchPathError) as exc:
         return f"ERROR: not a git repository ({exc})"
 
+    root = Path(repo.working_tree_dir).resolve()
+    target = Path(repo_path).resolve()
+    try:
+        scope = target.relative_to(root).as_posix()
+    except ValueError:
+        return f"ERROR: {repo_path} is outside the git work tree {root}"
+    # "." would be the whole repo; keep it explicit so callers see the scope.
+    pathspec = [scope] if scope not in ("", ".") else []
+
     sections: list[str] = []
     try:
-        unstaged = repo.git.diff()
+        unstaged = repo.git.diff("--", *pathspec) if pathspec else repo.git.diff()
         if unstaged.strip():
             sections.append(unstaged)
-        staged = repo.git.diff("--cached")
+        staged = (
+            repo.git.diff("--cached", "--", *pathspec)
+            if pathspec
+            else repo.git.diff("--cached")
+        )
         if staged.strip():
             sections.append(staged)
     except GitCommandError as exc:
@@ -47,6 +69,8 @@ def get_diff(repo_path: str, include_untracked: bool = True) -> str:
     if include_untracked:
         for rel_path in repo.untracked_files:
             absolute = Path(repo.working_tree_dir) / rel_path
+            if pathspec and not absolute.resolve().is_relative_to(target):
+                continue
             try:
                 body = absolute.read_text(encoding="utf-8", errors="replace")
             except OSError:
