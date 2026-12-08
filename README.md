@@ -1,4 +1,4 @@
-# Semantic Auditor: Catching Specification Gaming in AI-Generated Code
+## Autonomous SWE Agent & Semantic Auditor
 
 For installation, execution and exit codes, see the [current runbook](REPRODUCTION.md). The [architecture guide in simple Hinglish](docs/Architecture-Hinglish.docx) follows one issue from investigation to verdict. The experiment narrative and performance figures below describe the original hackathon implementation.
 
