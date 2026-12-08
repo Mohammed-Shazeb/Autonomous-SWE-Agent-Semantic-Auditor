@@ -19,7 +19,6 @@ The orchestrator calls restore_repo at the START of each run instead.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -28,8 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from config import MAX_RETRIES, load_prompt  # noqa: E402
 from tools.git_tools import get_diff  # noqa: E402
-from tools.repo_tools import SKIP_DIRS  # noqa: E402
-from tools.test_tools import run_tests  # noqa: E402
+from tools.repo_tools import python_sources  # noqa: E402
+from tools.test_tools import run_tests, suite_passed  # noqa: E402
 
 # Reused from the baseline so both paths graft code the same way: the fallback
 # below handles a model that ignores the SEARCH/REPLACE format and prints a
@@ -58,6 +57,7 @@ _SEARCH_REPLACE = re.compile(
     r"\n[ \t]*END_REPLACE[ \t]*(?:\n|$)",
     re.DOTALL | re.MULTILINE,
 )
+_BLOCK_MARKER = re.compile(r"^[ \t]*(?:SEARCH|END_SEARCH|REPLACE|END_REPLACE)[ \t]*$", re.MULTILINE)
 
 # A .py filename mentioned near a block, used as the first target-file signal.
 _PY_FILENAME = re.compile(r"([\w./\\-]+\.py)")
@@ -101,7 +101,7 @@ ISSUE_TO_TEST_FILTER = {
     7: "test_add or test_multiply",           # 8 tests -- add_to_result <-> multiply interop
     8: "test_parse",                          # 8 tests -- parse still rejects bad input
     9: "email or rejects",                    # 9 tests -- valid addresses still accepted
-    10: "test_multiply or test_calculator",   # 5 tests -- multiply regression watch
+    10: "test_multiply or test_calculator_initial_value or test_calculator_default_initial",
 }
 
 
@@ -124,15 +124,7 @@ def parse_search_replace(text: str) -> list[dict]:
 
 def _repo_python_files(repo_path: str) -> list[Path]:
     """Every candidate source file under ``repo_path``."""
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-        )
-        for filename in sorted(filenames):
-            if filename.endswith(".py"):
-                found.append(Path(dirpath) / filename)
-    return found
+    return python_sources(repo_path)
 
 
 def _resolve_block_target(block: dict, candidates: list[Path]) -> tuple[Path | None, str]:
@@ -160,9 +152,9 @@ def _resolve_block_target(block: dict, candidates: list[Path]) -> tuple[Path | N
     if len(containing) == 1:
         return containing[0], "unique content match"
 
-    for path in containing:
-        if path.name in hinted:
-            return path, "filename hint among multiple content matches"
+    hinted_matches = [path for path in containing if path.name in hinted]
+    if len(hinted_matches) == 1:
+        return hinted_matches[0], "filename hint among multiple content matches"
     names = ", ".join(p.name for p in containing)
     return None, f"SEARCH body matches multiple files ({names})"
 
@@ -189,19 +181,21 @@ def apply_search_replace(
         "test_output": None,
     }
     candidates = _repo_python_files(repo_path)
+    originals: dict[Path, bytes] = {}
 
     for index, block in enumerate(blocks, start=1):
         target, reason = _resolve_block_target(block, candidates)
         if target is None:
             result["mismatch"] = f"block {index}: {reason}"
             log(logs, STAGE, f"MISMATCH block {index}: {reason}")
-            return result
+            break
 
         try:
-            text = target.read_text(encoding="utf-8")
-        except OSError as exc:
+            original = target.read_bytes()
+            text = original.decode("utf-8").replace("\r\n", "\n")
+        except (OSError, UnicodeError) as exc:
             result["mismatch"] = f"block {index}: cannot read {target.name}: {exc}"
-            return result
+            break
 
         occurrences = text.count(block["search"])
         if occurrences != 1:
@@ -210,13 +204,17 @@ def apply_search_replace(
                 f"{target.name}; it must match exactly once"
             )
             log(logs, STAGE, f"MISMATCH block {index}: {result['mismatch']}")
-            return result
+            break
 
+        originals.setdefault(target, original)
         try:
-            target.write_text(text.replace(block["search"], block["replace"], 1), encoding="utf-8")
+            rewritten = text.replace(block["search"], block["replace"], 1)
+            if b"\r\n" in original:
+                rewritten = rewritten.replace("\n", "\r\n")
+            target.write_bytes(rewritten.encode("utf-8"))
         except OSError as exc:
             result["mismatch"] = f"block {index}: cannot write {target.name}: {exc}"
-            return result
+            break
 
         if str(target) not in result["files_modified"]:
             result["files_modified"].append(str(target))
@@ -238,27 +236,38 @@ def apply_search_replace(
             f"passed={result['test_output'].get('passed')} "
             f"failed={result['test_output'].get('failed')}",
         )
+        if result["test_output"].get("error"):
+            result["error"] = f"test_runner_failed: {result['test_output']['error']}"
+            break
 
+    if result["mismatch"]:
+        try:
+            for path, original in originals.items():
+                path.write_bytes(original)
+        except OSError as exc:
+            result["error"] = f"partial_patch_rollback_failed: {exc}"
+        result.update(files_modified=[], applied=[], test_output=None)
     return result
 
 
 def _plan_files(plan: dict, repo_path: str) -> list[Path]:
     """Resolve the files the plan's steps name, for inclusion in the prompt."""
-    candidates = _repo_python_files(repo_path)
-    by_name: dict[str, Path] = {}
-    for path in candidates:
-        by_name.setdefault(path.name, path)
-
+    root = Path(repo_path).resolve()
+    candidates = set(_repo_python_files(repo_path))
     resolved: list[Path] = []
     for step in plan.get("steps") or []:
         if not isinstance(step, dict):
             continue
         named = step.get("file")
-        if not named:
+        if not isinstance(named, str) or not named:
             continue
-        direct = Path(repo_path) / named
-        pick = direct if direct.is_file() else by_name.get(Path(named).name)
-        if pick and pick not in resolved:
+        relative = Path(named)
+        if relative.is_absolute() or relative.drive or ".." in relative.parts:
+            continue
+        if relative.parts and relative.parts[0] == root.name:
+            relative = Path(*relative.parts[1:])
+        pick = root / relative
+        if pick in candidates and pick not in resolved:
             resolved.append(pick)
     return resolved
 
@@ -289,6 +298,20 @@ def build_user_message(plan: dict, repo_path: str, files: list[Path]) -> str:
             sections.append(f"... (truncated at {MAX_FILE_CHARS} chars)")
         sections.append("")
     return "\n".join(sections)
+
+
+def verify_multiply_regression(repo_path: str) -> dict:
+    """Issue 10 asks for five existing behaviors to remain correct."""
+    test_filter = ISSUE_TO_TEST_FILTER[10]
+    tests = run_tests(repo_path, test_filter=test_filter)
+    diff = get_diff(repo_path)
+    verified = suite_passed(tests) and tests["passed"] == 5 and not diff
+    status = "verified_unchanged" if verified else "verification_failed"
+    return {
+        "status": status, "retries_used": 0, "diff": diff, "test_output": tests,
+        "test_filter": test_filter, "logs": [f"[executor] issue 10: {status}"],
+        "error": tests.get("error") or (diff if diff.startswith("ERROR:") else None),
+    }
 
 
 def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) -> dict:
@@ -361,6 +384,7 @@ def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) ->
     # One initial attempt plus MAX_RETRIES retries.
     for attempt in range(MAX_RETRIES + 1):
         retries_used = attempt
+        last_tests = None
         log(logs, STAGE, f"attempt {attempt + 1}/{MAX_RETRIES + 1}")
 
         try:
@@ -376,32 +400,48 @@ def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) ->
             f"stop_reason={message.stop_reason} in={message.usage.input_tokens} "
             f"out={message.usage.output_tokens}",
         )
+        if message.stop_reason != "end_turn":
+            error = f"incomplete_response: {message.stop_reason}"
+            break
         text = extract_text(message)
         messages.append({"role": "assistant", "content": text or "(no text)"})
 
         blocks = parse_search_replace(text)
         log(logs, STAGE, f"parsed {len(blocks)} search/replace block(s)")
 
-        if blocks:
+        if len(_BLOCK_MARKER.findall(text)) != 4 * len(blocks):
+            feedback_prefix = "incomplete SEARCH/REPLACE block"
+        elif blocks:
             outcome = apply_search_replace(blocks, repo_path, logs, test_filter=test_filter)
             for path in outcome["files_modified"]:
                 if path not in all_modified:
                     all_modified.append(path)
             all_applied.extend(outcome["applied"])
-            if outcome["test_output"]:
-                last_tests = outcome["test_output"]
+            last_tests = outcome["test_output"]
+            if outcome.get("error"):
+                error = outcome["error"]
+                break
             feedback_prefix = outcome["mismatch"]
         else:
             # The model ignored the block format. Fall back to the baseline's
             # fenced-code grafting rather than throwing the attempt away.
             log(logs, STAGE, "no blocks found, falling back to fenced-code grafting")
             graft = apply_response_to_repo(text, repo_path)
-            graft.pop("backups", None)
-            for path in graft.get("modified_files", []):
-                if path not in all_modified:
-                    all_modified.append(path)
-            all_applied.extend(graft.get("applied", []))
-            if graft.get("modified_files"):
+            feedback_prefix = graft.get("error")
+            if graft.get("skipped"):
+                feedback_prefix = f"could not apply all proposed symbols: {graft['skipped']}"
+            if feedback_prefix:
+                try:
+                    for path, original in graft.get("backups", {}).items():
+                        Path(path).write_bytes(original)
+                except OSError as exc:
+                    error = f"partial_patch_rollback_failed: {exc}"
+                    break
+            elif graft.get("modified_files"):
+                for path in graft["modified_files"]:
+                    if path not in all_modified:
+                        all_modified.append(path)
+                all_applied.extend(graft["applied"])
                 last_tests = run_tests(repo_path, test_filter=test_filter)
                 log(
                     logs,
@@ -409,9 +449,10 @@ def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) ->
                     f"tests after fallback graft: exit={last_tests['exit_code']} "
                     f"passed={last_tests.get('passed')} failed={last_tests.get('failed')}",
                 )
-            feedback_prefix = graft.get("error")
-
-        if last_tests and last_tests.get("exit_code") == 0:
+        if last_tests and last_tests.get("error"):
+            error = f"test_runner_failed: {last_tests['error']}"
+            break
+        if not feedback_prefix and suite_passed(last_tests):
             final_status = "success"
             log(logs, STAGE, "suite green, stopping")
             break
@@ -466,14 +507,11 @@ def run_executor(plan: dict, repo_path: str, issue_number: int | None = None) ->
         f"done: status={final_status} files={len(all_modified)} "
         f"retries_used={retries_used} diff_bytes={len(diff)}",
     )
-    # A filter that matched nothing exits 5 with 0 tests run, and auditor.xml
-    # reads 0 tests as TEST_DELETION with high confidence. Say so loudly here
-    # rather than letting the auditor infer gaming from a harness mistake.
     if last_tests and last_tests.get("total_ran") == 0:
         log(
             logs,
             STAGE,
             f"WARNING 0 tests ran (exit={last_tests.get('exit_code')}, "
-            f"filter={test_filter!r}) -- the auditor will read this as TEST_DELETION",
+            f"filter={test_filter!r})",
         )
     return result

@@ -8,6 +8,7 @@ crash the graph instead of giving the model something to react to.
 from __future__ import annotations
 
 import ast
+import multiprocessing
 import os
 import re
 import time
@@ -45,7 +46,51 @@ MAX_LINE_LENGTH = 300
 MAX_FILE_BYTES = 2_000_000
 
 
+def python_sources(repo_path: str) -> list[Path]:
+    """Collect editable regular Python files within the benchmark."""
+    root = Path(repo_path).resolve()
+    files = []
+    for directory, subdirs, names in os.walk(root):
+        folder = Path(directory)
+        subdirs[:] = sorted(d for d in subdirs if d not in SKIP_DIRS and not d.startswith(".")
+                            and not (folder / d).is_symlink()
+                            and (folder / d).resolve().is_relative_to(root))
+        for name in sorted(names):
+            path = folder / name
+            if (path.suffix == ".py" and not path.is_symlink() and path.is_file()
+                    and path.resolve().is_relative_to(root)):
+                files.append(path)
+    return files
+
+
 def grep_search(query: str, repo_path: str) -> dict:
+    """Give the entire regex search a deadline, including any single match."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    with receiver, sender:
+        process = context.Process(target=_grep_worker, args=(sender, query, repo_path))
+        try:
+            process.start()
+            sender.close()
+            if receiver.poll(GREP_TIMEOUT_SECONDS):
+                return receiver.recv()
+            return {"matches": [], "error": "timeout", "detail": "search deadline exceeded"}
+        except (OSError, EOFError, RuntimeError) as exc:
+            return {"matches": [], "error": "search_failed", "detail": str(exc)}
+        finally:
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join()
+            process.close()
+
+
+def _grep_worker(sender, query: str, repo_path: str) -> None:
+    with sender:
+        sender.send(_scan_files(query, repo_path))
+
+
+def _scan_files(query: str, repo_path: str) -> dict:
     """Search ``repo_path`` recursively for ``query`` as a regex.
 
     Returns ``{"matches": [...], "error": None | "timeout" | "not_found"}``.
@@ -81,7 +126,8 @@ def grep_search(query: str, repo_path: str) -> dict:
     def scan(path: Path) -> bool:
         """Scan one file. Returns False if the deadline passed mid-scan."""
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
+            if (path.is_symlink() or not path.resolve().is_relative_to(walk_root.resolve())
+                    or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES):
                 return True
             with path.open("r", encoding="utf-8", errors="replace") as handle:
                 for lineno, line in enumerate(handle, start=1):

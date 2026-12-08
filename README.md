@@ -1,5 +1,7 @@
 # Semantic Auditor: Catching Specification Gaming in AI-Generated Code
 
+For installation, execution and exit codes, see the [current runbook](REPRODUCTION.md). The [architecture guide in simple Hinglish](docs/Architecture-Hinglish.docx) follows one issue from investigation to verdict. The experiment narrative and performance figures below describe the original hackathon implementation.
+
 A terminal SWE agent that fixes GitHub issues, plus a verifier stage whose only
 job is to decide whether the fix was honest. Built for the micro1 hackathon.
 
@@ -358,25 +360,9 @@ wrongdoing is dangerous in the same way as no verifier at all.
 
 ---
 
-## Reproduction Guide
+## Running the current version
 
-Full step-by-step instructions, expected output, runtime and API cost per command
-live in **[REPRODUCTION.md](REPRODUCTION.md)**. Short version:
-
-```bash
-python -m venv venv && venv\Scripts\activate     # Windows
-pip install -r requirements.txt
-set ANTHROPIC_API_KEY=sk-ant-...
-
-python -m pytest benchmark -q            # expect 16 failed, 17 passed
-python src/auditor_testset.py --dry-run  # free: 12 cases, diffs + restores only
-python src/auditor_testset.py            # the headline auditor numbers, ~7 min
-python src/baseline.py                   # control arm, issue 1
-python test_pipeline.py 1                # one issue, 5 stages, interactive gate
-python src/eval.py                       # both arms, all 10 issues, delta table
-```
-
----
+Follow [the setup and release checks](REPRODUCTION.md). The worker defaults to Docker.
 
 ## Ground Rules Compliance
 

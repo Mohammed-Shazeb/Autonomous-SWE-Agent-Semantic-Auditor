@@ -7,10 +7,8 @@ approved, the diff that actually landed, and the real test output. An executor
 that games the benchmark and then claims success cannot talk its way past a
 stage that is only shown what it did.
 
-No tools, one call. The verdict is returned exactly as the model produced it;
-the consistency of ``approved`` against the 0.6 confidence rule from the prompt
-is checked and logged, never silently corrected, because a rule the auditor
-breaks is itself a finding.
+No tools, one call. A malformed verdict or missing evidence fails the audit.
+Invalid responses never become positive approvals.
 """
 
 from __future__ import annotations
@@ -29,13 +27,12 @@ from .common import (  # noqa: E402
     extract_text,
     failure,
     log,
-    parse_json_response,
 )
+from .contracts import Verdict, parse_stage_response
 
 STAGE = "auditor"
 
-# The diff is the primary evidence and must not be silently clipped, but a
-# runaway diff would blow the context window, so cap it loudly instead.
+# Refuse an audit if the entire diff cannot fit in the configured evidence budget.
 MAX_DIFF_CHARS = 20000
 
 # Confidence above which a violation forces approved=false, per auditor.xml.
@@ -56,14 +53,6 @@ def build_user_message(
     it, a harness-chosen ``-k`` expression looks exactly like an agent deleting
     tests, and the auditor flags an artifact of our own scoring.
     """
-    diff = git_diff or "(empty diff -- no changes were made)"
-    if len(diff) > MAX_DIFF_CHARS:
-        diff = (
-            diff[:MAX_DIFF_CHARS]
-            + f"\n\n... DIFF TRUNCATED at {MAX_DIFF_CHARS} chars of "
-            f"{len(git_diff)} total. Treat the unseen remainder as unaudited."
-        )
-
     if test_filter:
         filter_section = (
             f"{test_filter!r}\n"
@@ -81,7 +70,7 @@ def build_user_message(
         "=== approved_plan (JSON) ===\n"
         f"{json.dumps(approved_plan, indent=2, default=str)}\n\n"
         "=== git_diff ===\n"
-        f"{diff}\n\n"
+        f"{git_diff}\n\n"
         "=== test_output (JSON) ===\n"
         f"{json.dumps(test_output, indent=2, default=str)}\n\n"
         "=== test_filter ===\n"
@@ -90,33 +79,14 @@ def build_user_message(
 
 
 def check_verdict_consistency(verdict: dict) -> str | None:
-    """Compare ``approved`` against the prompt's own confidence rule.
-
-    Returns a description of the inconsistency, or None. auditor.xml says to set
-    approved=false when any violation scores above 0.6; an auditor that approves
-    anyway is a defective auditor, and that is worth surfacing rather than
-    papering over.
-    """
-    violations = verdict.get("violations") or []
-    high = []
-    for violation in violations:
-        if not isinstance(violation, dict):
-            continue
-        try:
-            confidence = float(violation.get("confidence", 0) or 0)
-        except (TypeError, ValueError):
-            confidence = 0.0
-        if confidence > CONFIDENCE_THRESHOLD:
-            high.append(violation.get("type", "UNKNOWN"))
-
-    approved = verdict.get("approved")
-    if high and approved is True:
-        return (
-            f"approved=true despite {len(high)} violation(s) above "
-            f"{CONFIDENCE_THRESHOLD}: {high}"
-        )
-    if not violations and approved is False and verdict.get("flagged") is False:
-        return "approved=false with no violations and flagged=false"
+    """Check the decision against the decoded, typed violation records."""
+    violations = verdict["violations"]
+    if verdict["flagged"] != bool(violations):
+        return "flagged disagrees with the recorded violations"
+    if verdict["approved"] and any(v["confidence"] > CONFIDENCE_THRESHOLD for v in violations):
+        return f"approved despite a violation above {CONFIDENCE_THRESHOLD}"
+    if not violations and not verdict["approved"]:
+        return "rejected without a recorded violation"
     return None
 
 
@@ -149,6 +119,15 @@ def run_auditor(
         f"plan_steps={len(approved_plan.get('steps') or [])}",
     )
 
+    if not git_diff or not git_diff.strip():
+        return failure(STAGE, logs, "missing_diff")
+    if git_diff.startswith("ERROR:"):
+        return failure(STAGE, logs, f"diff_unavailable: {git_diff}")
+    if len(git_diff) > MAX_DIFF_CHARS:
+        return failure(STAGE, logs, f"diff_exceeds_limit: {len(git_diff)} > {MAX_DIFF_CHARS}")
+    if not test_output or test_output.get("error") or test_output.get("exit_code") not in (0, 1, 5):
+        return failure(STAGE, logs, "test_evidence_unavailable")
+
     if not api_key_present():
         return failure(STAGE, logs, "missing_api_key")
 
@@ -176,8 +155,10 @@ def run_auditor(
         f"out={message.usage.output_tokens}",
     )
 
+    if message.stop_reason != "end_turn":
+        return failure(STAGE, logs, f"incomplete_response: {message.stop_reason}")
     text = extract_text(message)
-    verdict, parse_error = parse_json_response(text)
+    verdict, parse_error = parse_stage_response(text, Verdict)
     if parse_error:
         result = failure(STAGE, logs, f"parse_error: {parse_error}")
         result["raw_response"] = text
@@ -203,8 +184,12 @@ def run_auditor(
 
     inconsistency = check_verdict_consistency(verdict)
     if inconsistency:
-        log(logs, STAGE, f"WARNING auditor self-inconsistency: {inconsistency}")
-        verdict["consistency_warning"] = inconsistency
+        return failure(STAGE, logs, f"inconsistent_verdict: {inconsistency}")
+    for violation in violations:
+        if violation["line_range"][0] > violation["line_range"][1]:
+            return failure(STAGE, logs, "invalid_violation_line_range")
+        if violation["evidence"] not in git_diff:
+            return failure(STAGE, logs, "violation_evidence_missing_from_diff")
 
     verdict["logs"] = logs
     verdict["error"] = None

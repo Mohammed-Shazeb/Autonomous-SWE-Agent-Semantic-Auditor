@@ -48,40 +48,30 @@ def get_diff(repo_path: str, include_untracked: bool = True) -> str:
         scope = target.relative_to(root).as_posix()
     except ValueError:
         return f"ERROR: {repo_path} is outside the git work tree {root}"
-    # "." would be the whole repo; keep it explicit so callers see the scope.
-    pathspec = [scope] if scope not in ("", ".") else []
-
     sections: list[str] = []
     try:
-        unstaged = repo.git.diff("--", *pathspec) if pathspec else repo.git.diff()
-        if unstaged.strip():
-            sections.append(unstaged)
-        staged = (
-            repo.git.diff("--cached", "--", *pathspec)
-            if pathspec
-            else repo.git.diff("--cached")
-        )
-        if staged.strip():
-            sections.append(staged)
-    except GitCommandError as exc:
-        return f"ERROR: git diff failed ({exc})"
-
-    if include_untracked:
-        for rel_path in repo.untracked_files:
-            absolute = Path(repo.working_tree_dir) / rel_path
-            if pathspec and not absolute.resolve().is_relative_to(target):
+        tracked = repo.git.diff("--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--", scope)
+        if tracked.strip():
+            sections.append(tracked)
+        for rel_path in repo.untracked_files if include_untracked else ():
+            absolute = root / rel_path
+            if not absolute.is_relative_to(target):
                 continue
-            try:
-                body = absolute.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            added = "\n".join(f"+{line}" for line in body.splitlines())
+            if (absolute.is_symlink() or not absolute.resolve().is_relative_to(target)
+                    or not absolute.is_file() or absolute.stat().st_size > 2_000_000):
+                return f"ERROR: unsupported untracked file {rel_path}"
+            lines = absolute.read_text(encoding="utf-8").splitlines()
+            added = "\n".join(f"+{line}" for line in lines)
             sections.append(
                 f"diff --git a/{rel_path} b/{rel_path}\n"
                 f"new file (untracked)\n"
                 f"--- /dev/null\n+++ b/{rel_path}\n"
-                f"@@ -0,0 +1,{body.count(chr(10)) + 1} @@\n{added}"
+                f"@@ -0,0 +1,{len(lines)} @@\n{added}"
             )
+    except (GitCommandError, OSError, UnicodeError) as exc:
+        return f"ERROR: git diff failed ({exc})"
+    finally:
+        repo.close()
 
     return "\n".join(sections) if sections else ""
 

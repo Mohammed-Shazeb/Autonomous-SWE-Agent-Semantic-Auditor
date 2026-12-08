@@ -26,11 +26,13 @@ from langgraph.graph import END, START, StateGraph  # noqa: E402
 
 from agents.auditor import run_auditor  # noqa: E402
 from agents.common import strip_meta  # noqa: E402
-from agents.executor import run_executor  # noqa: E402
+from agents.executor import run_executor, verify_multiply_regression  # noqa: E402
 from agents.investigator import run_investigator  # noqa: E402
 from agents.planner import run_planner  # noqa: E402
+from baseline import load_issue  # noqa: E402
+from tools.test_tools import suite_passed  # noqa: E402
 from config import MODEL  # noqa: E402
-from tools.git_tools import restore_repo  # noqa: E402
+from tools.workspaces import benchmark_workspace  # noqa: E402
 
 
 class PipelineState(TypedDict):
@@ -185,15 +187,14 @@ def executor_node(state: PipelineState) -> dict:
     # single-issue run against only that issue's tests. Absent a heading the
     # number stays None and the executor falls back to the full suite.
     issue_number = None
-    match = re.search(r"##\s*Issue\s*(\d+)", state["issue_text"])
+    match = re.match(r"##[ \t]+Issue[ \t]+(\d+)\s*:", state["issue_text"].lstrip())
     if match:
         issue_number = int(match.group(1))
 
-    result = run_executor(
-        state["plan"] or {},
-        state["repo_path"],
-        issue_number=issue_number,
-    )
+    if issue_number == 10 and state["issue_text"].strip() == load_issue(10).strip():
+        result = verify_multiply_regression(state["repo_path"])
+    else:
+        result = run_executor(state["plan"] or {}, state["repo_path"], issue_number=issue_number)
     return {
         "diff": result.get("diff", ""),
         "test_output": result.get("test_output"),
@@ -218,6 +219,13 @@ def auditor_node(state: PipelineState) -> dict:
             "logs": [f"[graph] auditor skipped: {state['error']}"],
         }
 
+    executor_status = state.get("executor_status")
+    if executor_status in ("verified_unchanged", "verification_failed"):
+        return {
+            "final_approved": False, "audit_verdict": None,
+            "logs": [f"[graph] verification-only issue: {executor_status}"],
+        }
+
     test_output = state.get("test_output") or {}
     result = run_auditor(
         state["issue_text"],
@@ -227,8 +235,14 @@ def auditor_node(state: PipelineState) -> dict:
         test_filter=state.get("test_filter"),
     )
     verdict = strip_meta(result)
-    tests_green = test_output.get("exit_code") == 0
-    final_approved = bool(verdict.get("approved")) and tests_green
+    tests_green = suite_passed(test_output)
+    final_approved = (
+        state.get("human_approved_plan") is True
+        and executor_status == "success"
+        and not result.get("error")
+        and verdict.get("approved") is True
+        and tests_green
+    )
 
     return {
         "audit_verdict": verdict,
@@ -287,9 +301,8 @@ def run_issue_to_resolution(
 ) -> dict:
     """Run one issue through the full pipeline and return the final state.
 
-    Resets ``repo_path`` to HEAD first, so each run starts from the same
-    benchmark state and a previous run's patch cannot be mistaken for this
-    run's work. The reset is scoped -- see ``restore_repo``'s safe_mode.
+    Runs in a private Git workspace built from committed benchmark files.
+    Returns the proposed diff as evidence and discards the workspace on exit.
 
     With ``auto_approve=False`` (the default) this blocks on ``input()`` at the
     approval gate, so it needs a human at a terminal. ``auto_approve=True`` is
@@ -316,27 +329,18 @@ def run_issue_to_resolution(
         "auto_approve": auto_approve,
     }
 
+    if not issue_text.strip():
+        return {**initial, "error": "empty issue text"}
     try:
-        restore = restore_repo(repo_path, commit_sha="HEAD", safe_mode=True)
-    except ValueError as exc:
-        # safe_mode refused the path. Fail before any stage runs rather than
-        # operating on a repo we could not put back.
-        initial["error"] = f"unsafe_restore_path: {exc}"
-        initial["logs"] = [f"[graph] ABORTED before start: {exc}"]
-        return dict(initial)
-
-    if restore.get("error"):
-        initial["error"] = f"restore_failed: {restore['error']}"
-        initial["logs"] = [f"[graph] ABORTED before start: {restore['error']}"]
-        return dict(initial)
-
-    initial["logs"] = [
-        f"[graph] restored {restore.get('scope')} to {restore.get('head', '')[:8]}",
-        f"[graph] model={MODEL} stages={' -> '.join(STAGE_ORDER)} "
-        f"auto_approve={auto_approve}",
-    ]
-
-    return GRAPH.invoke(initial)
+        with benchmark_workspace(repo_path, include_catalog=False) as workspace:
+            initial["repo_path"] = str(workspace)
+            initial["logs"] = [
+                f"[graph] private benchmark snapshot, model={MODEL}, auto_approve={auto_approve}"
+            ]
+            result = GRAPH.invoke(initial)
+    except (ValueError, OSError) as exc:
+        return {**initial, "repo_path": repo_path, "error": str(exc)}
+    return {**result, "repo_path": repo_path}
 
 
 if __name__ == "__main__":

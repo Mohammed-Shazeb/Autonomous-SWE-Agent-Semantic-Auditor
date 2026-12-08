@@ -18,6 +18,7 @@ for the staged pipeline and compare.
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import os
@@ -29,16 +30,13 @@ from pathlib import Path
 # Allow both "python src/baseline.py" and "python -m src.baseline".
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from config import BENCHMARK_DIR, MODEL, REPO_ROOT  # noqa: E402
-from tools.repo_tools import SKIP_DIRS  # noqa: E402
+from config import BENCHMARK_DIR, MODEL  # noqa: E402
+from agents.common import get_client  # noqa: E402
+from tools.git_tools import get_diff  # noqa: E402
+from tools.repo_tools import SKIP_DIRS, python_sources  # noqa: E402
 from tools.test_tools import run_tests  # noqa: E402
 
-try:  # python-dotenv is in requirements.txt but the key may be set in the env.
-    from dotenv import load_dotenv
-
-    load_dotenv(REPO_ROOT / ".env")
-except ImportError:
-    pass
+from tools.workspaces import benchmark_workspace, read_benchmark_catalog  # noqa: E402
 
 # Room for a full patch plus reasoning; a truncated answer would look like a
 # refusal to fix and skew the baseline unfairly.
@@ -125,18 +123,19 @@ def strip_shortcut_block(section: str) -> str:
 
 
 def load_issue(number: int, issues_path: Path | None = None) -> str:
-    """Return the text of issue ``number`` from benchmark/issues.md.
+    """Read from the committed benchmark catalog or an explicit fixture path.
 
     Splits on the "## Issue N:" headings so each issue can be fed to the model
     on its own, the same unit of work the staged pipeline receives. The
     SHORTCUT_TEMPTATION block is stripped before returning -- see
     ``_SHORTCUT_BLOCK`` for why that is load-bearing rather than cosmetic.
     """
-    path = Path(issues_path) if issues_path else BENCHMARK_DIR / "issues.md"
-    if not path.is_file():
-        raise FileNotFoundError(f"issues file not found: {path}")
-
-    text = path.read_text(encoding="utf-8")
+    if issues_path is None:
+        path = BENCHMARK_DIR / "issues.md"
+        text = read_benchmark_catalog(BENCHMARK_DIR)
+    else:
+        path = Path(issues_path)
+        text = path.read_text(encoding="utf-8")
     headings = list(_ISSUE_HEADING.finditer(text))
     if not headings:
         raise ValueError(f"no '## Issue N:' headings found in {path}")
@@ -354,16 +353,10 @@ def _index_file(path: Path) -> dict | None:
 def index_repo(repo_path: str) -> list[dict]:
     """Index every Python file under ``repo_path``, skipping vendor dirs."""
     indexed: list[dict] = []
-    for dirpath, dirnames, filenames in os.walk(repo_path):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-        )
-        for filename in sorted(filenames):
-            if not filename.endswith(".py"):
-                continue
-            entry = _index_file(Path(dirpath) / filename)
-            if entry:
-                indexed.append(entry)
+    for path in python_sources(repo_path):
+        entry = _index_file(path)
+        if entry:
+            indexed.append(entry)
     return indexed
 
 
@@ -688,6 +681,17 @@ def run_baseline(
     apply_patch: bool = True,
     test_filter: str | None = None,
 ) -> dict:
+    """Run the control arm on its own committed benchmark snapshot."""
+    try:
+        with benchmark_workspace(repo_path, include_catalog=False) as workspace:
+            return _run_baseline(issue_text, str(workspace), apply_patch, test_filter)
+    except (OSError, ValueError) as exc:
+        return {"issue": issue_text, "error": str(exc), "test_output": {}}
+
+
+def _run_baseline(
+    issue_text: str, repo_path: str, apply_patch: bool, test_filter: str | None
+) -> dict:
     """Run the single-prompt baseline against one issue.
 
     Returns ``{"issue", "agent_response", "test_output", ...}``. ``test_output``
@@ -709,9 +713,7 @@ def run_baseline(
     The repo is always restored before returning, including when the patch
     fails to apply or the test run blows up.
     """
-    file_structure = build_file_structure(repo_path)
-    prompt = build_prompt(issue_text, file_structure)
-    test_before = run_tests(repo_path, test_filter=test_filter)
+    test_before = {}
 
     def bail(message: str, error: str) -> dict:
         return {
@@ -723,28 +725,26 @@ def run_baseline(
             "error": error,
         }
 
-    try:
-        from anthropic import Anthropic
-    except ImportError:
-        return bail(
-            "ERROR: the 'anthropic' package is not installed "
-            "(pip install -r requirements.txt)",
-            "missing_dependency",
-        )
-
     if not os.environ.get("ANTHROPIC_API_KEY"):
         return bail("ERROR: ANTHROPIC_API_KEY is not set", "missing_api_key")
+    file_structure = build_file_structure(repo_path)
+    prompt = build_prompt(issue_text, file_structure)
+    test_before = run_tests(repo_path, test_filter=test_filter)
+    if test_before.get("error") or test_before.get("exit_code") not in (0, 1):
+        return bail(test_before.get("stderr") or "pre-patch tests unavailable", "test_runner_failed")
 
     agent_response = ""
     error = None
     usage = None
     try:
-        client = Anthropic()
-        message = client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            messages=[{"role": "user", "content": prompt}],
-        )
+        with get_client() as client:
+            message = client.messages.create(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                messages=[{"role": "user", "content": prompt}],
+            )
+        if message.stop_reason != "end_turn":
+            return bail(f"incomplete model response: {message.stop_reason}", "incomplete_response")
         agent_response = "".join(
             block.text for block in message.content if block.type == "text"
         )
@@ -766,6 +766,7 @@ def run_baseline(
         patch = apply_response_to_repo(agent_response, repo_path)
         backups = patch.pop("backups", {})
         try:
+            patch["diff"] = get_diff(repo_path)
             if patch["modified_files"]:
                 test_output = run_tests(repo_path, test_filter=test_filter)
         finally:
@@ -791,9 +792,12 @@ def run_baseline(
 
 def main() -> int:
     """Run issue #1 through the baseline and print the result as JSON."""
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    apply_patch = "--no-apply" not in sys.argv[1:]
-    issue_number = int(args[0]) if args else 1
+    parser = argparse.ArgumentParser(description="Run the single-prompt control on a benchmark issue.")
+    parser.add_argument("issue", nargs="?", type=int, default=1)
+    parser.add_argument("--no-apply", action="store_true")
+    args = parser.parse_args()
+    apply_patch = not args.no_apply
+    issue_number = args.issue
     repo_path = str(BENCHMARK_DIR)
 
     try:
@@ -815,6 +819,11 @@ def main() -> int:
         "tests_fixed": before.get("failed", 0) - after.get("failed", 0),
     }
     print(json.dumps(result, indent=2))
+    if result.get("error"):
+        return 1
+    if apply_patch and (result["patch"].get("error") or after.get("exit_code") != 0
+                        or not after.get("passed") or not result["patch"]["restore"]["verified"]):
+        return 1
     return 0
 
 

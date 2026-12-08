@@ -47,7 +47,7 @@ def get_client():
     """
     from anthropic import Anthropic
 
-    return Anthropic()
+    return Anthropic(timeout=90.0, max_retries=2)
 
 
 def log(logs: list, stage: str, message: str) -> None:
@@ -68,7 +68,6 @@ def call_model(
     baseline.py so the comparison isolates scaffolding rather than sampling
     settings.
     """
-    client = get_client()
     kwargs: dict = {
         "model": MODEL,
         "max_tokens": max_tokens,
@@ -77,7 +76,8 @@ def call_model(
     }
     if tools:
         kwargs["tools"] = tools
-    return client.messages.create(**kwargs)
+    with get_client() as client:
+        return client.messages.create(**kwargs)
 
 
 def extract_text(message) -> str:
@@ -87,61 +87,28 @@ def extract_text(message) -> str:
     )
 
 
-def _extract_json_object(text: str) -> str | None:
-    """Return the first complete ``{...}`` object in ``text``, or None.
-
-    Brace-matched rather than regex-matched, and string-aware, so a brace
-    inside a JSON string value cannot end the object early. This also means a
-    fenced ```json block needs no special handling: the fence sits outside the
-    braces.
-    """
-    start = text.find("{")
-    if start == -1:
-        return None
-
-    depth = 0
-    in_string = False
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start:index + 1]
-    return None
+def _unique_keys(pairs: list[tuple]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        result[key] = value
+    return result
 
 
 def parse_json_response(text: str) -> tuple[dict | None, str | None]:
-    """Parse the JSON a stage was asked to emit. Returns ``(parsed, error)``.
-
-    The prompts all say "output ONLY valid JSON", but a stage that adds a
-    sentence of preamble anyway should degrade to a reported parse failure, not
-    a crashed graph -- so the object is located inside whatever prose arrived.
-    """
-    if not text or not text.strip():
+    """Decode exactly one JSON object, optionally surrounded by a Markdown fence."""
+    candidate = text.strip()
+    if not candidate:
         return None, "empty_response"
-
-    candidate = _extract_json_object(text)
-    if candidate is None:
-        return None, "no_json_object_found"
+    lines = candidate.splitlines()
+    if len(lines) >= 3 and lines[0].lower() in ("```json", "```") and lines[-1] == "```":
+        candidate = "\n".join(lines[1:-1])
 
     try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(candidate, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError) as exc:
         return None, f"json_decode_error: {exc}"
-
     if not isinstance(parsed, dict):
         return None, "json_not_an_object"
     return parsed, None

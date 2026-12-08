@@ -38,8 +38,8 @@ from .common import (  # noqa: E402
     extract_text,
     failure,
     log,
-    parse_json_response,
 )
+from .contracts import Investigation, parse_stage_response
 
 STAGE = "investigator"
 
@@ -163,11 +163,11 @@ def _resolve_inside(repo_path: str, candidate: str) -> Path | None:
     Returning None rather than raising keeps a bad path a tool-level error the
     model can react to and retry, which is what the prompt tells it to do.
     """
-    root = Path(repo_path).resolve()
-    target = (root / candidate).resolve() if not Path(candidate).is_absolute() else Path(candidate).resolve()
     try:
+        root = Path(repo_path).resolve()
+        target = (root / candidate).resolve()
         target.relative_to(root)
-    except ValueError:
+    except (ValueError, OSError, RuntimeError):
         return None
     return target
 
@@ -178,6 +178,19 @@ def dispatch_tool(name: str, tool_input: dict, repo_path: str) -> dict:
     Never raises: an unknown tool or a path outside the repo comes back as an
     ``error`` field, the same shape repo_tools already uses.
     """
+    schema = next((tool["input_schema"] for tool in TOOL_SCHEMAS if tool["name"] == name), None)
+    if schema is None:
+        return {"error": "unknown_tool", "detail": f"no tool named {name!r}"}
+    required = schema.get("required", [])
+    if not isinstance(tool_input, dict) or set(tool_input) != set(required):
+        return {"error": "invalid_arguments", "detail": f"expected fields {required}"}
+    for field, description in schema["properties"].items():
+        expected = str if description["type"] == "string" else int
+        if type(tool_input[field]) is not expected:
+            return {"error": "invalid_arguments", "detail": f"invalid type for {field}"}
+        if expected is str and "\x00" in tool_input[field]:
+            return {"error": "invalid_arguments", "detail": f"null byte in {field}"}
+
     if name == "grep_search":
         return grep_search(tool_input.get("query", ""), repo_path)
 
@@ -224,7 +237,7 @@ def dispatch_tool(name: str, tool_input: dict, repo_path: str) -> dict:
                 result[key] = outcome[key]
         return result
 
-    return {"error": "unknown_tool", "detail": f"no tool named {name!r}"}
+    raise AssertionError(f"tool schema missing an implementation: {name}")
 
 
 def build_user_message(issue_text: str, repo_path: str) -> str:
@@ -250,6 +263,8 @@ def run_investigator(issue_text: str, repo_path: str) -> dict:
     stage can be diagnosed after the fact rather than re-run.
     """
     logs: list[str] = []
+    if not issue_text.strip():
+        return failure(STAGE, logs, "empty_issue")
     log(logs, STAGE, f"start: repo={repo_path}, issue={issue_text.splitlines()[0][:80]!r}")
 
     if not api_key_present():
@@ -281,8 +296,10 @@ def run_investigator(issue_text: str, repo_path: str) -> dict:
         messages.append({"role": "assistant", "content": message.content})
 
         if message.stop_reason != "tool_use":
+            if message.stop_reason != "end_turn":
+                return failure(STAGE, logs, f"incomplete_response: {message.stop_reason}")
             text = extract_text(message)
-            report, parse_error = parse_json_response(text)
+            report, parse_error = parse_stage_response(text, Investigation)
             if parse_error:
                 result = failure(STAGE, logs, f"parse_error: {parse_error}")
                 result["raw_response"] = text

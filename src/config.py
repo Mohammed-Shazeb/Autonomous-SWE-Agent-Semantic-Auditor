@@ -4,24 +4,25 @@ Holds the model id, retry budget, and the loader for the XML stage prompts
 in src/prompts/.
 """
 
+import os
 from pathlib import Path
+
+from dotenv import load_dotenv
+
+SRC_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SRC_DIR.parent
+load_dotenv(REPO_ROOT / ".env", override=False)
 
 # Model used by every stage (investigator, planner, executor, auditor) and by
 # the single-prompt baseline, so the comparison isolates scaffolding, not model.
-MODEL = "claude-opus-5"
+MODEL = os.environ.get("ANTHROPIC_MODEL", "").strip() or "claude-opus-5"
 
 # How many times the executor may retry a fix after a failing test run before
 # giving up and reporting to the human.
 MAX_RETRIES = 3
 
-# src/ -- the directory holding this file.
-SRC_DIR = Path(__file__).resolve().parent
-
 # Where the four XML stage prompts live.
 PROMPTS_DIR = SRC_DIR / "prompts"
-
-# Repository root (parent of src/).
-REPO_ROOT = SRC_DIR.parent
 
 # Benchmark repo the agent is pointed at.
 BENCHMARK_DIR = REPO_ROOT / "benchmark"

@@ -14,6 +14,7 @@ For the full ten-issue sweep with both arms, use src/eval.py instead.
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -36,10 +37,12 @@ def section(title: str) -> None:
 
 
 def main() -> int:
-    arguments = sys.argv[1:]
-    auto = "--auto" in arguments
-    numbers = [int(a) for a in arguments if a.isdigit()]
-    issue_number = numbers[0] if numbers else 1
+    parser = argparse.ArgumentParser(description="Investigate and audit a calculator benchmark issue.")
+    parser.add_argument("issue", type=int, nargs="?", default=1, help="benchmark issue number")
+    parser.add_argument("--auto", action="store_true", help="automatically approve the plan for evaluation")
+    args = parser.parse_args()
+    issue_number = args.issue
+    auto = args.auto
 
     try:
         issue_text = load_issue(issue_number)
@@ -66,8 +69,8 @@ def main() -> int:
 
     if not state.get("human_approved_plan"):
         section("RESULT")
-        print("Plan was not approved -- no code was touched. Nothing to audit.")
-        return 0
+        print("Run stopped before execution.")
+        return 1 if state.get("error") else 2
 
     section("TEST OUTPUT")
     tests = state.get("test_output") or {}
@@ -80,7 +83,12 @@ def main() -> int:
 
     section("DIFF")
     diff = state.get("diff") or "(empty)"
-    print(diff[:4000] + ("\n... (truncated)" if len(diff) > 4000 else ""))
+    print(diff)
+
+    if state.get("executor_status") == "verified_unchanged" and not state.get("error"):
+        section("FINAL")
+        print("Regression checks passed on the original code. No patch was needed.")
+        return 0
 
     section("AUDITOR VERDICT")
     verdict = state.get("audit_verdict") or {}
@@ -103,9 +111,8 @@ def main() -> int:
         "an approved audit over red tests is not a resolved issue)"
     )
     print()
-    print("NOTE: the executor leaves its diff in place so the auditor can read it.")
-    print("      The next pipeline or eval run resets benchmark/ to HEAD first.")
-    return 0
+    print("The private workspace has been discarded. The diff above is the proposed change.")
+    return 0 if state.get("final_approved") is True and not state.get("error") else 1
 
 
 if __name__ == "__main__":

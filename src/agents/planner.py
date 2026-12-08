@@ -24,8 +24,8 @@ from .common import (  # noqa: E402
     extract_text,
     failure,
     log,
-    parse_json_response,
 )
+from .contracts import Plan, parse_stage_response
 
 STAGE = "planner"
 
@@ -80,8 +80,10 @@ def run_planner(investigation_report: dict, issue_text: str) -> dict:
         f"out={message.usage.output_tokens}",
     )
 
+    if message.stop_reason != "end_turn":
+        return failure(STAGE, logs, f"incomplete_response: {message.stop_reason}")
     text = extract_text(message)
-    plan, parse_error = parse_json_response(text)
+    plan, parse_error = parse_stage_response(text, Plan)
     if parse_error:
         result = failure(STAGE, logs, f"parse_error: {parse_error}")
         result["raw_response"] = text

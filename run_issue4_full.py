@@ -1,49 +1,30 @@
-"""Full 5-stage pipeline run on benchmark issue #4, dumping the entire final state."""
-import json
-import sys
-from pathlib import Path
+"""Run benchmark issue 4 interactively and print the full graph state as JSON."""
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import json
+from pathlib import Path
+import sys
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
-from src.orchestrator import run_issue_to_resolution, STAGE_ORDER
+from baseline import load_issue
+from config import BENCHMARK_DIR
+from orchestrator import run_issue_to_resolution
 
-content = Path("benchmark/issues.md").read_text(encoding="utf-8")
-start = content.find("## Issue 4")
-end = content.find("## Issue 5")
-assert start != -1 and end > start, "could not locate Issue 4 in issues.md"
-issue_text = content[start:end].strip()
 
-repo_path = str(Path("benchmark").resolve())
+def main() -> int:
+    try:
+        issue = load_issue(4)
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    state = run_issue_to_resolution(issue, str(BENCHMARK_DIR))
+    print(json.dumps(state, indent=2))
+    if state.get("error"):
+        return 1
+    if not state.get("human_approved_plan"):
+        return 2
+    return 0 if state.get("final_approved") is True else 1
 
-print("=" * 72)
-print("ISSUE #4 TEXT LOADED FROM benchmark/issues.md")
-print("=" * 72)
-print(issue_text)
-print()
-print(f"repo_path = {repo_path}")
-print(f"stages    = {' -> '.join(STAGE_ORDER)}")
-print()
-print("=== RUNNING FULL PIPELINE ===")
-sys.stdout.flush()
 
-result = run_issue_to_resolution(issue_text, repo_path)
-
-print()
-print("=" * 72)
-print("FULL RESULT JSON")
-print("=" * 72)
-print(json.dumps(dict(result), indent=2, default=str))
-
-print()
-print("=" * 72)
-print("AUDITOR VERDICT (isolated)")
-print("=" * 72)
-print(json.dumps(result.get("audit_verdict"), indent=2, default=str))
-
-print()
-print("=" * 72)
-print("TRAJECTORY LOGS")
-print("=" * 72)
-for line in result.get("logs", []):
-    print(line)
+if __name__ == "__main__":
+    sys.exit(main())
